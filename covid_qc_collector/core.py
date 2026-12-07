@@ -33,15 +33,19 @@ def create_output_dirs(config):
 def find_analysis_dirs(config, check_complete=True):
     """
     """
-    miseq_run_id_regex = "\d{6}_M\d{5}_\d+_\d{9}-[A-Z0-9]{5}"
-    nextseq_run_id_regex = "\d{6}_VH\d{5}_\d+_[A-Z0-9]{9}"
+    illumina_run_id_regexes = {
+        'miseq': r"\d{6}_M\d{5}_\d+_\d{9}-[A-Z0-9]{5}",
+        'nextseq': r"\d{6}_VH\d{5}_\d+_[A-Z0-9]{9}",
+        'i100': r"\d{8}_SH\d{5}_\d+_[A-Z0-9]{10}-[A-Z0-9]{3}"
+    }
+    
     analysis_by_run_dir = config['analysis_by_run_dir']
     subdirs = os.scandir(analysis_by_run_dir)
     
     for subdir in subdirs:
         run_id = subdir.name
-        matches_miseq_regex = re.match(miseq_run_id_regex, run_id)
-        matches_nextseq_regex = re.match(nextseq_run_id_regex, run_id)
+        illumina_run_id_regex_matches = {k: re.match(pattern=v, string=run_id) for k, v in illumina_run_id_regexes.items()}
+        matches_illumina_run_id_format = any(x is not None for x in illumina_run_id_regex_matches.values())
         not_excluded = run_id not in config['excluded_runs']
         ready_to_collect = False
         if check_complete:
@@ -57,7 +61,7 @@ def find_analysis_dirs(config, check_complete=True):
 
         conditions_checked = {
             "is_directory": subdir.is_dir(),
-            "matches_illumina_run_id_format": ((matches_miseq_regex is not None) or (matches_nextseq_regex is not None)),
+            "matches_illumina_run_id_format": matches_illumina_run_id_format,
             "not_excluded": not_excluded,
             "ready_to_collect": ready_to_collect,
         }
