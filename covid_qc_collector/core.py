@@ -12,6 +12,12 @@ import covid_qc_collector.parsers as parsers
 import covid_qc_collector.samplesheet as samplesheet
 
 
+ILLUMINA_RUN_ID_REGEXES = {
+    'miseq': r"\d{6}_M\d{5}_\d+_\d{9}-[A-Z0-9]{5}",
+    'nextseq': r"\d{6}_VH\d{5}_\d+_[A-Z0-9]{9}",
+    'i100': r"\d{8}_SH\d{5}_\d+_[A-Z0-9]{10}-[A-Z0-9]{3}"
+}
+
 def create_output_dirs(config):
     """
     """
@@ -44,8 +50,8 @@ def find_analysis_dirs(config, check_complete=True):
     
     for subdir in subdirs:
         run_id = subdir.name
-        illumina_run_id_regex_matches = {k: re.match(pattern=v, string=run_id) for k, v in illumina_run_id_regexes.items()}
-        matches_illumina_run_id_format = any(x is not None for x in illumina_run_id_regex_matches.values())
+        illumina_run_id_regex_matches = {k: re.match(pattern=v, string=run_id) for k, v in ILLUMINA_RUN_ID_REGEXES.items()}
+        matches_illumina_run_id_format = any(x is not None for x in ILLUMINA_RUN_ID_REGEXES.values())
         not_excluded = run_id not in config['excluded_runs']
         ready_to_collect = False
         if check_complete:
@@ -115,15 +121,16 @@ def plates_by_run(config):
     logging.info(json.dumps({"event_type": "collect_plates_by_run_start"}))
     plates_by_run = []
     all_analysis_dirs = sorted(list(os.listdir(config['analysis_by_run_dir'])))
-    all_run_ids = filter(lambda x: re.match('\d{6}_[VM]', x) != None, all_analysis_dirs)
+    all_run_ids = filter(lambda x: re.match(r"(?:\d{8}|\d{6})_[VMS]", x) != None, all_analysis_dirs)
+
     for run_id in all_run_ids:
         if run_id in config['excluded_runs']:
             continue
         sequencer_type = None
-        if re.match('\d{6}_M\d{5}_', run_id):
-            sequencer_type = 'miseq'
-        elif re.match('\d{6}_VH\d{5}_', run_id):
-            sequencer_type = 'nextseq'
+        for seq_type, run_id_regex in ILLUMINA_RUN_ID_REGEXES.items():
+            if re.match(run_id_regex, run_id):
+                sequencer_type = seq_type
+
         samplesheet_path = samplesheet.find_samplesheet_for_run(run_id, config['sequencer_output_dirs'])
         if samplesheet_path and sequencer_type:
             logging.info(json.dumps({

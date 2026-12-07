@@ -15,6 +15,8 @@ def find_samplesheet_for_run(run_id, sequencer_output_dirs):
         sequencer_type = 'miseq'
     elif re.match('\d{6}_VH', run_id):
         sequencer_type = 'nextseq'
+    elif re.match('\d{8}_SH', run_id):
+        sequencer_type = 'i100'
     else:
         return samplesheet_path
 
@@ -58,6 +60,21 @@ def find_samplesheet_for_run(run_id, sequencer_output_dirs):
             most_recent_demultiplexing_outdir = os.path.join(sequencer_run_dir, 'Analysis', sorted(demultiplexing_output_dirs)[-1])
             logging.debug(json.dumps({"event_type": "determined_most_recent_demultiplexing_outdir", "run_id": run_id, "demultiplexing_outdir": most_recent_demultiplexing_outdir}))
             samplesheets = glob.glob(os.path.join(most_recent_demultiplexing_outdir, 'Data', 'SampleSheet*.csv'))
+    elif sequencer_type == 'i100':
+        logging.debug(json.dumps({"event_type": "determined_sequencer_type", "run_id": run_id, "sequencer_type": sequencer_type}))
+        for sequencer_output_dir in sequencer_output_dirs:
+            if not re.search('i100', sequencer_output_dir):
+                continue
+            for run_dir in os.listdir(sequencer_output_dir):
+                run_dir = os.path.abspath(os.path.join(sequencer_output_dir, run_dir))
+                if os.path.basename(run_dir) == run_id:
+                    sequencer_run_dir = run_dir
+                    logging.debug(json.dumps({"event_type": "found_sequencer_output_dir", "run_id": run_id, "sequencer_output_dir": sequencer_run_dir}))
+        if os.path.exists(os.path.join(sequencer_run_dir, 'Analysis')):
+            demultiplexing_output_dirs = os.listdir(os.path.join(sequencer_run_dir, 'Analysis'))
+            most_recent_demultiplexing_outdir = os.path.join(sequencer_run_dir, 'Analysis', sorted(demultiplexing_output_dirs)[-1])
+            logging.debug(json.dumps({"event_type": "determined_most_recent_demultiplexing_outdir", "run_id": run_id, "demultiplexing_outdir": most_recent_demultiplexing_outdir}))
+            samplesheets = glob.glob(os.path.join(most_recent_demultiplexing_outdir, 'inputs', 'SampleSheet*.csv'))
 
     if len(samplesheets) == 1:
         samplesheet_path = samplesheets[0]
@@ -69,7 +86,7 @@ def count_covid19_production_samples_in_samplesheet(samplesheet_path, sequencer_
     """
     """
     num_covid19_production_samples = 0
-    if sequencer_type == 'nextseq':
+    if sequencer_type in {'nextseq', 'i100'}:
         with open(samplesheet_path, 'r') as f:
             for row in f:
                 if re.search(',covid-19_production,', row):
