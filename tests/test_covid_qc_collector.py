@@ -74,6 +74,31 @@ class TestScanInterval(CollectorTestCase):
                 self.assertEqual(3600.0, main.get_scan_interval_seconds({'scan_interval_seconds': value}))
 
 
+class TestLogFile(CollectorTestCase):
+    def test_log_file_is_appended_to_and_rotated(self):
+        log_file = os.path.join(self.dir, 'logs', 'collector.log.jsonl')
+        for _ in range(2):
+            handler = main.make_log_handler(log_file, 1)
+            handler.emit(logging.makeLogRecord({'msg': 'line'}))
+            handler.close()
+        with open(log_file) as f:
+            self.assertEqual('line\nline\n', f.read())
+
+        # A log that was last written on an earlier day is rotated, even if the
+        # collector wasn't running at midnight. Only one rotated log is kept.
+        two_days_ago = time.time() - 2 * 24 * 3600
+        os.utime(log_file, (two_days_ago, two_days_ago))
+        self.write('logs/collector.log.jsonl.2020-01-01', 'old')
+        handler = main.make_log_handler(log_file, 1)
+        handler.emit(logging.makeLogRecord({'msg': 'new'}))
+        handler.close()
+        with open(log_file) as f:
+            self.assertEqual('new\n', f.read())
+        rotated = [name for name in os.listdir(os.path.dirname(log_file)) if name != 'collector.log.jsonl']
+        self.assertEqual(1, len(rotated))
+        self.assertNotIn('collector.log.jsonl.2020-01-01', rotated)
+
+
 class TestDaemon(CollectorTestCase):
     def start(self):
         process = subprocess.Popen(
