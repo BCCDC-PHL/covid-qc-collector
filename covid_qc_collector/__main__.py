@@ -130,6 +130,9 @@ def run_scan(config_path: str, config: dict[str, object], stop: threading.Event)
     logged, and the scan moves on to the next run. Any other failure propagates
     to the caller and ends this scan.
 
+    The index of collected runs is written before and after collecting, so that it reflects
+    any data that was deleted since the last scan, and any that this scan collected.
+
     :param config_path: Path to the config file, reloaded before each run.
     :type config_path: str
     :param config: Application config.
@@ -143,15 +146,12 @@ def run_scan(config_path: str, config: dict[str, object], stop: threading.Event)
 
     scan_start_timestamp = datetime.datetime.now()
 
-    logging.info(json.dumps({"event_type": "parse_plates_by_run_started"}))
-    plates_by_run = core.plates_by_run(config)
-    logging.info(json.dumps({"event_type": "parse_plates_by_run_complete"}))
-    plates_by_run_output_file = os.path.join(config['output_dir'], 'plates_by_run.json')
-    core.write_json_atomic(plates_by_run_output_file, plates_by_run)
-    logging.info(json.dumps({"event_type": "write_plates_by_run_file_complete", "plates_by_run_file": plates_by_run_output_file}))
+    core.write_missing_run_summaries(config)
+    core.write_plates_by_run_file(config)
 
     for analysis_dir in core.scan(config):
         if stop.is_set():
+            core.write_plates_by_run_file(config)
             logging.info(json.dumps({"event_type": "scan_interrupted"}))
             return config
         # core.scan yields None for directories that it skips.
@@ -164,6 +164,8 @@ def run_scan(config_path: str, config: dict[str, object], stop: threading.Event)
             continue
         try:
             core.collect_outputs(config, analysis_dir)
+            # Updated on every scan, in case the samplesheet or fastq files have changed.
+            core.write_run_summary(config, run_id)
         except Exception as e:
             logging.error(json.dumps({
                 "event_type": "collect_outputs_failed",
@@ -172,6 +174,8 @@ def run_scan(config_path: str, config: dict[str, object], stop: threading.Event)
                 "error": str(e),
                 "traceback": traceback.format_exc(),
             }))
+
+    core.write_plates_by_run_file(config)
 
     scan_duration_seconds = (datetime.datetime.now() - scan_start_timestamp).total_seconds()
     logging.info(json.dumps({"event_type": "scan_complete", "scan_duration_seconds": scan_duration_seconds}))

@@ -1,4 +1,3 @@
-import collections
 import glob
 import json
 import logging
@@ -18,6 +17,9 @@ ILLUMINA_RUN_ID_REGEXES = {
     'nextseq': r"\d{6}_VH\d{5}_\d+_[A-Z0-9]{9}",
     'i100': r"\d{8}_SH\d{5}_\d+_[A-Z0-9]{10}-[A-Z0-9]{3}"
 }
+
+ARTIC_QC_SUFFIX = '_qc.json'
+RUN_SUMMARY_SUFFIX = '_summary.json'
 
 def write_json_atomic(path: str, obj: object) -> None:
     """
@@ -68,6 +70,7 @@ def create_output_dirs(config):
         os.path.join(base_outdir, 'ncov-tools-plots', 'tree-snps'),
         os.path.join(base_outdir, 'ncov-tools-qc-sequencing'),
         os.path.join(base_outdir, 'ncov-tools-summary'),
+        os.path.join(base_outdir, 'run-summary'),
     ]
     for output_dir in output_dirs:
         if not os.path.exists(output_dir):
@@ -126,84 +129,188 @@ def find_analysis_dirs(config, check_complete=True):
             yield None
 
 
-def get_plate_ids_for_run(run_id, artic_qc_path):
+def run_summary_path(config: dict[str, object], run_id: str) -> str:
     """
+    Path to the summary of a run, which is also its entry in `plates_by_run.json`.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :param run_id: Sequencing run ID.
+    :type run_id: str
+    :return: Path to the summary.
+    :rtype: str
     """
-    plate_ids = set()
-    run = collections.OrderedDict()
+    return os.path.join(config['output_dir'], 'run-summary', run_id + RUN_SUMMARY_SUFFIX)
+
+
+def get_plate_ids(artic_qc: list[dict[str, object]]) -> list[int]:
+    """
+    Get the IDs of the plates that a run's libraries are on, not counting controls.
+
+    :param artic_qc: The run's collected artic QC records.
+    :type artic_qc: list[dict[str, object]]
+    :return: Sorted plate IDs.
+    :rtype: list[int]
+    """
+    return sorted({
+        record['plate_id'] for record in artic_qc
+        if record.get('plate_id') is not None and not record['library_id'].startswith(('POS', 'NEG'))
+    })
+
+
+def count_fastq_pairs(config: dict[str, object], run_id: str) -> Optional[int]:
+    """
+    Count the pairs of fastq files that were input to a run's analysis.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :param run_id: Sequencing run ID.
+    :type run_id: str
+    :return: Number of pairs, or None if the run's fastq input dir doesn't exist.
+    :rtype: Optional[int]
+    """
+    fastq_input_dir = os.path.join(config['fastq_input_dir'], run_id)
+    if not os.path.isdir(fastq_input_dir):
+        return None
+    fastq_input_paths = glob.glob(os.path.join(fastq_input_dir, '*.fastq.gz'))
+    fastq_input_paths = [path for path in fastq_input_paths if not re.match(r'Undetermined_R[12]\.fastq\.gz', os.path.basename(path))]
+
+    return len(fastq_input_paths) // 2
+
+
+def count_samplesheet_samples(config: dict[str, object], run_id: str) -> Optional[int]:
+    """
+    Count the COVID-19 production samples in a run's samplesheet.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :param run_id: Sequencing run ID.
+    :type run_id: str
+    :return: Number of samples, or None if there's no samplesheet, or it can't be read.
+    :rtype: Optional[int]
+    """
+    sequencer_type = None
+    for seq_type, run_id_regex in ILLUMINA_RUN_ID_REGEXES.items():
+        if re.match(run_id_regex, run_id):
+            sequencer_type = seq_type
+
+    try:
+        samplesheet_path = samplesheet.find_samplesheet_for_run(run_id, config['sequencer_output_dirs'])
+        if samplesheet_path and sequencer_type:
+            return samplesheet.count_covid19_production_samples_in_samplesheet(samplesheet_path, sequencer_type)
+        logging.error(json.dumps({"event_type": "failed_to_find_samplesheet_file", "run_id": run_id}))
+    except Exception as e:
+        # The run's QC data has still been collected, so it should be listed without the count.
+        logging.error(json.dumps({
+            "event_type": "count_samplesheet_samples_failed",
+            "sequencing_run_id": run_id,
+            "error": str(e),
+            "traceback": traceback.format_exc(),
+        }))
+
+    return None
+
+
+def write_run_summary(config: dict[str, object], run_id: str) -> None:
+    """
+    Write (or update) the summary of a run whose artic QC has been collected.
+
+    Runs with no plates (eg. only controls) don't get a summary, so they aren't listed on the site.
+
+    The counts depend on files outside of the output dir, which may be gone by now.
+    If so, any count that we already have is kept, otherwise it's null.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :param run_id: Sequencing run ID.
+    :type run_id: str
+    :return: None
+    :rtype: None
+    """
+    artic_qc_path = os.path.join(config['output_dir'], 'artic-qc', run_id + ARTIC_QC_SUFFIX)
+    if not os.path.exists(artic_qc_path):
+        return
     with open(artic_qc_path, 'r') as f:
-        try:
-            next(f)
-        except StopIteration as e:
-            pass
-        for line in f:
-            library_id = line.strip().split(',')[0]
-            if not (re.match('POS', library_id) or re.match('NEG', library_id)):
-                plate_id = int(library_id.split('-')[1])
-                plate_ids.add(plate_id)
+        plate_ids = get_plate_ids(json.load(f))
+    if not plate_ids:
+        return
 
-    plate_ids = list(plate_ids)
+    summary_path = run_summary_path(config, run_id)
+    previous = {}
+    if os.path.exists(summary_path):
+        with open(summary_path, 'r') as f:
+            previous = json.load(f)
 
-    return plate_ids
+    counts = {
+        'num_fastq_symlink_pairs': count_fastq_pairs(config, run_id),
+        'num_covid19_production_samples_in_samplesheet': count_samplesheet_samples(config, run_id),
+    }
+    summary = {'run_id': run_id}
+    for key, count in counts.items():
+        summary[key] = previous.get(key) if count is None else count
+    summary['plate_ids'] = plate_ids
 
-            
-def plates_by_run(config):
+    if summary != previous:
+        write_json_atomic(summary_path, summary)
+        logging.info(json.dumps({"event_type": "write_run_summary_complete", "run_id": run_id, "dst_file": summary_path}))
+
+
+def write_missing_run_summaries(config: dict[str, object]) -> None:
     """
-    """
-    logging.info(json.dumps({"event_type": "collect_plates_by_run_start"}))
-    plates_by_run = []
-    all_analysis_dirs = sorted(list(os.listdir(config['analysis_by_run_dir'])))
-    all_run_ids = filter(lambda x: re.match(r"(?:\d{8}|\d{6})_[VMS]", x) != None, all_analysis_dirs)
+    Write a summary for each run that has been collected but doesn't have one.
 
-    for run_id in all_run_ids:
-        if run_id in config['excluded_runs']:
+    These are mostly runs that were collected before we started writing summaries. That
+    includes excluded runs: excluding a run only stops it from being scanned.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :return: None
+    :rtype: None
+    """
+    for filename in sorted(os.listdir(os.path.join(config['output_dir'], 'artic-qc'))):
+        run_id = filename.removesuffix(ARTIC_QC_SUFFIX)
+        if run_id == filename or os.path.exists(run_summary_path(config, run_id)):
             continue
-        sequencer_type = None
-        for seq_type, run_id_regex in ILLUMINA_RUN_ID_REGEXES.items():
-            if re.match(run_id_regex, run_id):
-                sequencer_type = seq_type
-
         try:
-            samplesheet_path = samplesheet.find_samplesheet_for_run(run_id, config['sequencer_output_dirs'])
-            if samplesheet_path and sequencer_type:
-                logging.info(json.dumps({
-                    "event_type": "found_samplesheet_file",
-                    "run_id": run_id,
-                    "samplesheet_path": samplesheet_path
-                }))
-                num_covid19_production_samples_in_samplesheet = samplesheet.count_covid19_production_samples_in_samplesheet(samplesheet_path, sequencer_type)
-                fastq_input_dir = os.path.join(config['fastq_input_dir'], run_id)
-                fastq_input_paths = glob.glob(os.path.join(fastq_input_dir, '*.fastq.gz'))
-                fastq_input_paths = list(filter(lambda x: not re.match('Undetermined_R[12].fastq.gz', os.path.basename(x)), fastq_input_paths))
-                artic_qc_path = os.path.join(config['analysis_by_run_dir'], run_id, 'ncov2019-artic-nf-v' + config['artic_output_version'] + '-output', run_id + '.qc.csv')
-                if os.path.isfile(artic_qc_path):
-                    plate_ids = get_plate_ids_for_run(run_id, artic_qc_path)
-                    if plate_ids:
-                        run = collections.OrderedDict()
-                        run['run_id'] = run_id
-                        run['num_fastq_symlink_pairs'] = int(len(fastq_input_paths) / 2)
-                        run['num_covid19_production_samples_in_samplesheet'] = num_covid19_production_samples_in_samplesheet
-                        run['plate_ids'] = plate_ids
-                        plates_by_run.append(run)
-            else:
-                logging.error(json.dumps({
-                    "event_type": "failed_to_find_samplesheet_file",
-                    "run_id": run_id
-                }))
+            write_run_summary(config, run_id)
         except Exception as e:
             # A problem with one run shouldn't stop the others from being listed (or collected).
             logging.error(json.dumps({
-                "event_type": "collect_plates_for_run_failed",
+                "event_type": "write_run_summary_failed",
                 "sequencing_run_id": run_id,
                 "error": str(e),
                 "traceback": traceback.format_exc(),
             }))
 
-    logging.info(json.dumps({
-        "event_type": "collect_plates_by_run_complete"
-    }))
 
-    return plates_by_run
+def write_plates_by_run_file(config: dict[str, object]) -> None:
+    """
+    Write `plates_by_run.json`, the index of runs that the site offers.
+
+    It's built from the summaries of the runs that have been collected, and never from the
+    analysis dirs. So a run stays on the site once it's been collected, even if it's later
+    excluded to keep scans quick, or its analysis dir is moved or deleted.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :return: None
+    :rtype: None
+    """
+    plates_by_run = []
+    for filename in sorted(os.listdir(os.path.join(config['output_dir'], 'run-summary'))):
+        run_id = filename.removesuffix(RUN_SUMMARY_SUFFIX)
+        # If a run's artic QC has been deleted, then there's nothing for the site to show.
+        if run_id == filename or not os.path.exists(os.path.join(config['output_dir'], 'artic-qc', run_id + ARTIC_QC_SUFFIX)):
+            continue
+        try:
+            with open(run_summary_path(config, run_id), 'r') as f:
+                plates_by_run.append(json.load(f))
+        except (OSError, ValueError) as e:
+            logging.error(json.dumps({"event_type": "read_run_summary_failed", "sequencing_run_id": run_id, "error": str(e)}))
+
+    plates_by_run_output_file = os.path.join(config['output_dir'], 'plates_by_run.json')
+    write_json_atomic(plates_by_run_output_file, plates_by_run)
+    logging.info(json.dumps({"event_type": "write_plates_by_run_file_complete", "plates_by_run_file": plates_by_run_output_file, "num_runs": len(plates_by_run)}))
 
 
 def scan(config: dict[str, object]) -> Iterator[Optional[dict[str, str]]]:
@@ -271,7 +378,7 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
     # artic-qc
     latest_artic_output_path = find_latest_artic_output(analysis_dir['path'])
     artic_qc_src_file = os.path.join(latest_artic_output_path, run_id + '.qc.csv')
-    artic_qc_dst_file = os.path.join(config['output_dir'], "artic-qc", run_id + "_qc.json")
+    artic_qc_dst_file = os.path.join(config['output_dir'], "artic-qc", run_id + ARTIC_QC_SUFFIX)
     if os.path.exists(artic_qc_src_file) and not os.path.exists(artic_qc_dst_file):
         artic_qc = parsers.parse_artic_qc(artic_qc_src_file, run_id)
         write_json_atomic(artic_qc_dst_file, artic_qc)
