@@ -4,7 +4,7 @@ from setuptools import setup, find_namespace_packages
 setup(
     name='covid-qc-collector',
     version='1.0.1',
-    packages=find_namespace_packages(),
+    packages=find_namespace_packages(exclude=['tests', 'tests.*']),
     entry_points={
         "console_scripts": [
             "covid-qc-collector = covid_qc_collector.__main__:main",
