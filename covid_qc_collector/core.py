@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shutil
+import traceback
 
 from typing import Iterator, Optional
 
@@ -17,6 +18,43 @@ ILLUMINA_RUN_ID_REGEXES = {
     'nextseq': r"\d{6}_VH\d{5}_\d+_[A-Z0-9]{9}",
     'i100': r"\d{8}_SH\d{5}_\d+_[A-Z0-9]{10}-[A-Z0-9]{3}"
 }
+
+def write_json_atomic(path: str, obj: object) -> None:
+    """
+    Write `obj` to `path` as JSON, via a temporary file that is renamed over
+    `path`, so that readers never see a partially-written file.
+
+    :param path: Destination file path.
+    :type path: str
+    :param obj: JSON-serializable object to write.
+    :type obj: object
+    :return: None
+    :rtype: None
+    """
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'w') as f:
+        json.dump(obj, f, indent=2)
+        f.write('\n')
+    os.replace(tmp_path, path)
+
+
+def find_latest_version(output_dirs: list[str]) -> Optional[str]:
+    """
+    Find the output directory with the highest pipeline version. Versions are
+    compared numerically, so v0.10 is later than v0.9.
+
+    :param output_dirs: Output directories, named like '<pipeline>-v<version>-output'
+    :type output_dirs: list[str]
+    :return: Path to the latest output directory, or None if there aren't any.
+    :rtype: Optional[str]
+    """
+    def version_key(output_dir):
+        name = os.path.basename(output_dir)
+        version = name.split('-v', 1)[-1]
+        return [int(n) for n in re.findall(r'\d+', version)], name
+
+    return max(output_dirs, key=version_key, default=None)
+
 
 def create_output_dirs(config):
     """
@@ -39,19 +77,13 @@ def create_output_dirs(config):
 def find_analysis_dirs(config, check_complete=True):
     """
     """
-    illumina_run_id_regexes = {
-        'miseq': r"\d{6}_M\d{5}_\d+_\d{9}-[A-Z0-9]{5}",
-        'nextseq': r"\d{6}_VH\d{5}_\d+_[A-Z0-9]{9}",
-        'i100': r"\d{8}_SH\d{5}_\d+_[A-Z0-9]{10}-[A-Z0-9]{3}"
-    }
-    
     analysis_by_run_dir = config['analysis_by_run_dir']
     subdirs = os.scandir(analysis_by_run_dir)
     
     for subdir in subdirs:
         run_id = subdir.name
         illumina_run_id_regex_matches = {k: re.match(pattern=v, string=run_id) for k, v in ILLUMINA_RUN_ID_REGEXES.items()}
-        matches_illumina_run_id_format = any(x is not None for x in ILLUMINA_RUN_ID_REGEXES.values())
+        matches_illumina_run_id_format = any(x is not None for x in illumina_run_id_regex_matches.values())
         not_excluded = run_id not in config['excluded_runs']
         ready_to_collect = False
         if check_complete:
@@ -131,31 +163,40 @@ def plates_by_run(config):
             if re.match(run_id_regex, run_id):
                 sequencer_type = seq_type
 
-        samplesheet_path = samplesheet.find_samplesheet_for_run(run_id, config['sequencer_output_dirs'])
-        if samplesheet_path and sequencer_type:
-            logging.info(json.dumps({
-                "event_type": "found_samplesheet_file",
-                "run_id": run_id,
-                "samplesheet_path": samplesheet_path
-            }))
-            num_covid19_production_samples_in_samplesheet = samplesheet.count_covid19_production_samples_in_samplesheet(samplesheet_path, sequencer_type)
-            fastq_input_dir = os.path.join(config['fastq_input_dir'], run_id)
-            fastq_input_paths = glob.glob(os.path.join(fastq_input_dir, '*.fastq.gz'))
-            fastq_input_paths = list(filter(lambda x: not re.match('Undetermined_R[12].fastq.gz', os.path.basename(x)), fastq_input_paths))
-            artic_qc_path = os.path.join(config['analysis_by_run_dir'], run_id, 'ncov2019-artic-nf-v' + config['artic_output_version'] + '-output', run_id + '.qc.csv')
-            if os.path.isfile(artic_qc_path):
-                plate_ids = get_plate_ids_for_run(run_id, artic_qc_path)
-                if plate_ids:
-                    run = collections.OrderedDict()
-                    run['run_id'] = run_id
-                    run['num_fastq_symlink_pairs'] = int(len(fastq_input_paths) / 2)
-                    run['num_covid19_production_samples_in_samplesheet'] = num_covid19_production_samples_in_samplesheet
-                    run['plate_ids'] = plate_ids
-                    plates_by_run.append(run)
-        else:
+        try:
+            samplesheet_path = samplesheet.find_samplesheet_for_run(run_id, config['sequencer_output_dirs'])
+            if samplesheet_path and sequencer_type:
+                logging.info(json.dumps({
+                    "event_type": "found_samplesheet_file",
+                    "run_id": run_id,
+                    "samplesheet_path": samplesheet_path
+                }))
+                num_covid19_production_samples_in_samplesheet = samplesheet.count_covid19_production_samples_in_samplesheet(samplesheet_path, sequencer_type)
+                fastq_input_dir = os.path.join(config['fastq_input_dir'], run_id)
+                fastq_input_paths = glob.glob(os.path.join(fastq_input_dir, '*.fastq.gz'))
+                fastq_input_paths = list(filter(lambda x: not re.match('Undetermined_R[12].fastq.gz', os.path.basename(x)), fastq_input_paths))
+                artic_qc_path = os.path.join(config['analysis_by_run_dir'], run_id, 'ncov2019-artic-nf-v' + config['artic_output_version'] + '-output', run_id + '.qc.csv')
+                if os.path.isfile(artic_qc_path):
+                    plate_ids = get_plate_ids_for_run(run_id, artic_qc_path)
+                    if plate_ids:
+                        run = collections.OrderedDict()
+                        run['run_id'] = run_id
+                        run['num_fastq_symlink_pairs'] = int(len(fastq_input_paths) / 2)
+                        run['num_covid19_production_samples_in_samplesheet'] = num_covid19_production_samples_in_samplesheet
+                        run['plate_ids'] = plate_ids
+                        plates_by_run.append(run)
+            else:
+                logging.error(json.dumps({
+                    "event_type": "failed_to_find_samplesheet_file",
+                    "run_id": run_id
+                }))
+        except Exception as e:
+            # A problem with one run shouldn't stop the others from being listed (or collected).
             logging.error(json.dumps({
-                "event_type": "failed_to_find_samplesheet_file",
-                "run_id": run_id
+                "event_type": "collect_plates_for_run_failed",
+                "sequencing_run_id": run_id,
+                "error": str(e),
+                "traceback": traceback.format_exc(),
             }))
 
     logging.info(json.dumps({
@@ -186,7 +227,7 @@ def find_latest_artic_output(analysis_dir):
     artic_output_dirs = glob.glob(os.path.join(analysis_dir, artic_output_dir_glob))
     latest_artic_output_dir = None
     if len(artic_output_dirs) > 0:
-        latest_artic_output_dir = os.path.abspath(artic_output_dirs[-1])
+        latest_artic_output_dir = os.path.abspath(find_latest_version(artic_output_dirs))
 
     return latest_artic_output_dir
 
@@ -199,7 +240,7 @@ def find_latest_ncov_tools_output(artic_output_dir):
     if artic_output_dir is not None and os.path.exists(artic_output_dir):
         ncov_tools_output_dirs = glob.glob(os.path.join(artic_output_dir, ncov_tools_output_dir_glob))
         if len(ncov_tools_output_dirs) > 0:
-            latest_ncov_tools_output_dir = os.path.abspath(ncov_tools_output_dirs[-1])
+            latest_ncov_tools_output_dir = os.path.abspath(find_latest_version(ncov_tools_output_dirs))
 
     return latest_ncov_tools_output_dir
 
@@ -233,14 +274,13 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
     artic_qc_dst_file = os.path.join(config['output_dir'], "artic-qc", run_id + "_qc.json")
     if os.path.exists(artic_qc_src_file) and not os.path.exists(artic_qc_dst_file):
         artic_qc = parsers.parse_artic_qc(artic_qc_src_file, run_id)
-        with open(artic_qc_dst_file, 'w') as f:
-            json.dump(artic_qc, f, indent=2)
-            logging.info(json.dumps({
-                "event_type": "write_artic_qc_complete",
-                "run_id": run_id,
-                "src_file": artic_qc_src_file,
-                "dst_file": artic_qc_dst_file
-            }))
+        write_json_atomic(artic_qc_dst_file, artic_qc)
+        logging.info(json.dumps({
+            "event_type": "write_artic_qc_complete",
+            "run_id": run_id,
+            "src_file": artic_qc_src_file,
+            "dst_file": artic_qc_dst_file
+        }))
 
     # ncov-tools-plots
     latest_ncov_tools_output_path = find_latest_ncov_tools_output(latest_artic_output_path)
@@ -316,9 +356,8 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
             )
             if not os.path.exists(amplicon_depth_dst_file):
                 amplicon_depth = parsers.parse_amplicon_depth_bed(amplicon_depth_src_file)
-                with open(amplicon_depth_dst_file, 'w') as f:
-                    json.dump(amplicon_depth, f, indent=2)
-                    logging.info(json.dumps({"event_type": "amplicon_depth_file_complete", "run_id": run_id, "plate_number": plate_number, "library_id": library_id, "src_file": amplicon_depth_src_file, "dst_file": amplicon_depth_dst_file}))
+                write_json_atomic(amplicon_depth_dst_file, amplicon_depth)
+                logging.info(json.dumps({"event_type": "amplicon_depth_file_complete", "run_id": run_id, "plate_number": plate_number, "library_id": library_id, "src_file": amplicon_depth_src_file, "dst_file": amplicon_depth_dst_file}))
         
     
     # ncov-tools-qc-summary
@@ -337,8 +376,7 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
         )
         if os.path.exists(summary_qc_src_file) and not os.path.exists(summary_qc_dst_file):
             ncov_tools_summary_qc = parsers.parse_ncov_tools_summary_qc(summary_qc_src_file)
-            with open(summary_qc_dst_file, 'w') as f:
-                json.dump(ncov_tools_summary_qc, f, indent=2)
-                logging.info(json.dumps({"event_type": "ncov-tools_summary_qc_file_complete", "run_id": run_id, "plate_number": plate_number, "src_file": summary_qc_src_file, "dst_file": summary_qc_dst_file}))
+            write_json_atomic(summary_qc_dst_file, ncov_tools_summary_qc)
+            logging.info(json.dumps({"event_type": "ncov-tools_summary_qc_file_complete", "run_id": run_id, "plate_number": plate_number, "src_file": summary_qc_src_file, "dst_file": summary_qc_dst_file}))
 
     logging.info(json.dumps({"event_type": "collect_outputs_complete"}))

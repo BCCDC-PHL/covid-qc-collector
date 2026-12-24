@@ -2,3 +2,4 @@ dev-config.json
 *.pyc
 *.egg-info
 test_*
+!tests/test_*.py
