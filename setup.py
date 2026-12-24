@@ -3,7 +3,7 @@ from setuptools import setup, find_namespace_packages
 
 setup(
     name='covid-qc-collector',
-    version='1.0.1',
+    version='1.1.0',
     packages=find_namespace_packages(exclude=['tests', 'tests.*']),
     entry_points={
         "console_scripts": [
