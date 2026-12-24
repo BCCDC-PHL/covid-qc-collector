@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -146,15 +147,74 @@ class TestCollect(CollectorTestCase):
             artic_qc = ARTIC_QC_HEADER + 'R1234567890-101-A-A01,1.0,99.0,29000,5000,a.fa,a.bam,TRUE\n'
         self.write(f'{artic_dir}/{run_id}.qc.csv', artic_qc)
         self.write(f'miseq/{run_id}/SampleSheet.csv', 'S1,R1234567890-101-A-A01,\n')
+        for filename in ['S1_R1.fastq.gz', 'S1_R2.fastq.gz', 'Undetermined_R1.fastq.gz', 'Undetermined_R2.fastq.gz']:
+            self.write(f'fastq/{run_id}/{filename}', '')
 
     def test_collects_artic_qc_and_plates(self):
         self.add_run(RUN_1)
         self.run_scan()
         self.assertEqual(
-            [{'run_id': RUN_1, 'num_fastq_symlink_pairs': 0, 'num_covid19_production_samples_in_samplesheet': 1, 'plate_ids': [101]}],
+            [{'run_id': RUN_1, 'num_fastq_symlink_pairs': 1, 'num_covid19_production_samples_in_samplesheet': 1, 'plate_ids': [101]}],
             self.read_output('plates_by_run.json'))
         artic_qc = self.read_output('artic-qc', RUN_1 + '_qc.json')
         self.assertEqual(['R1234567890-101-A-A01'], [record['library_id'] for record in artic_qc])
+
+    def update_config(self, **changes):
+        self.config.update(changes)
+        self.write('config.json', json.dumps(self.config))
+
+    def test_collected_runs_stay_listed(self):
+        self.add_run(RUN_1)
+        self.run_scan()
+        index = self.read_output('plates_by_run.json')
+        self.assertEqual([RUN_1], [run['run_id'] for run in index])
+
+        self.update_config(excluded_runs_list=self.write('excluded.csv', RUN_1 + '\n'))
+        self.run_scan()
+        self.assertEqual(index, self.read_output('plates_by_run.json'))
+
+        # Moved on to new input dirs
+        self.update_config(**{key: os.path.join(self.dir, 'new', key) for key in ['analysis_by_run_dir', 'fastq_input_dir']})
+        os.makedirs(self.config['analysis_by_run_dir'])
+        self.run_scan()
+        self.assertEqual(index, self.read_output('plates_by_run.json'))
+
+        # Taken off the site
+        os.remove(os.path.join(self.config['output_dir'], 'artic-qc', RUN_1 + '_qc.json'))
+        self.run_scan()
+        self.assertEqual([], self.read_output('plates_by_run.json'))
+
+    def test_runs_collected_before_summaries_were_added(self):
+        self.add_run(RUN_1)
+        self.add_run(RUN_2)
+        self.run_scan()
+        index = self.read_output('plates_by_run.json')
+        for run_id in [RUN_1, RUN_2]:
+            os.remove(core.run_summary_path(self.config, run_id))
+        shutil.rmtree(os.path.join(self.dir, 'miseq', RUN_2))
+        shutil.rmtree(os.path.join(self.dir, 'fastq', RUN_2))
+        self.update_config(excluded_runs_list=self.write('excluded.csv', f'{RUN_1}\n{RUN_2}\n'))
+        self.run_scan()
+        self.assertEqual([
+            index[0],
+            {**index[1], 'num_fastq_symlink_pairs': None, 'num_covid19_production_samples_in_samplesheet': None},
+        ], self.read_output('plates_by_run.json'))
+
+    def test_counts_are_updated_but_not_lost(self):
+        self.add_run(RUN_1)
+        self.run_scan()
+        self.write(f'miseq/{RUN_1}/SampleSheet.csv', 'S1,R1234567890-101-A-A01,\nS2,R1234567891-101-A-A02,\n')
+        shutil.rmtree(os.path.join(self.dir, 'fastq', RUN_1))
+        self.run_scan()
+        run = self.read_output('plates_by_run.json')[0]
+        self.assertEqual(2, run['num_covid19_production_samples_in_samplesheet'])
+        self.assertEqual(1, run['num_fastq_symlink_pairs'])
+
+    def test_runs_with_only_controls_are_not_listed(self):
+        self.add_run(RUN_1, artic_qc=ARTIC_QC_HEADER + 'NEG20240101-nCoVWGS-1-A,99.0,1.0,0,5,a.fa,a.bam,FALSE\n')
+        self.run_scan()
+        self.assertTrue(self.output_exists('artic-qc', RUN_1 + '_qc.json'))
+        self.assertEqual([], self.read_output('plates_by_run.json'))
 
     def test_unrecognized_directories_are_skipped(self):
         self.add_run(RUN_1)

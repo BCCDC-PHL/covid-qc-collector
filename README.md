@@ -34,6 +34,30 @@ This tool takes a single config file, in JSON format, with the following structu
 }
 ```
 
+# Outputs
+
+```
+<output_dir>/
+├── plates_by_run.json                             # Index of all sequencing runs that have been collected
+├── run-summary/<SEQUENCING_RUN_ID>_summary.json   # That sequencing run's entry in the index
+├── artic-qc/<SEQUENCING_RUN_ID>_qc.json
+├── ncov-tools-plots/
+├── ncov-tools-qc-sequencing/<SEQUENCING_RUN_ID>/
+└── ncov-tools-summary/
+```
+
+The index is built from the files in `run-summary`, not from what's found when scanning. So a sequencing run stays on the site once it's been
+collected, even if it's then added to `excluded_runs_list`, its analysis directory is moved or deleted, or `analysis_by_run_dir` is changed.
+
+If a sequencing run in `artic-qc` has no summary (eg. because it was collected by an older version of this tool), one is written at the start of the next scan.
+The numbers of fastq pairs and samplesheet samples are `null` if those files can't be found. Sequencing runs that are still being scanned have them updated on each scan.
+For any others, delete the summary to have it written again.
+
+To take a sequencing run off the site, add it to `excluded_runs_list` (so that it isn't collected again), then delete its files from the subdirectories of `output_dir`.
+It's dropped from the index at the start of the next scan.
+
+Each output file is only written once. To collect a sequencing run again, delete its files from the subdirectories of `output_dir`, without excluding it.
+
 # Logging
 This tool outputs [structured logs](https://www.honeycomb.io/blog/structured-logging-and-your-team/) in [JSON Lines](https://jsonlines.org/) format:
 
