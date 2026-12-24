@@ -4,12 +4,15 @@ import argparse
 import datetime
 import json
 import logging
+import logging.handlers
 import math
 import os
 import signal
 import sys
 import threading
 import traceback
+
+from typing import Optional
 
 import covid_qc_collector.config
 import covid_qc_collector.core as core
@@ -18,6 +21,30 @@ DEFAULT_SCAN_INTERVAL_SECONDS = 3600.0
 MAX_SCAN_INTERVAL_SECONDS = 365 * 24 * 3600.0
 
 LOG_FORMAT = '{"timestamp": "%(asctime)s.%(msecs)03d", "level": "%(levelname)s", "module": "%(module)s", "function_name": "%(funcName)s", "line_num": %(lineno)d, "message": %(message)s}'
+
+
+def make_log_handler(log_file: Optional[str] = None, log_retention_days: int = 90) -> logging.Handler:
+    """
+    Make the handler that log records are written to.
+
+    If a log file is given, logs are appended to it (so restarting doesn't overwrite
+    it), and it's rotated at midnight. Rotated logs are named with the date they
+    cover (eg. 'covid-qc-collector.log.jsonl.2026-10-05').
+
+    :param log_file: Path to the log file. If None, log to stderr.
+    :type log_file: Optional[str]
+    :param log_retention_days: Number of rotated log files to keep. 0 keeps all of them.
+    :type log_retention_days: int
+    :return: The log handler.
+    :rtype: logging.Handler
+    """
+    if log_file is None:
+        return logging.StreamHandler()
+
+    os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
+
+    return logging.handlers.TimedRotatingFileHandler(
+        log_file, when='midnight', backupCount=log_retention_days, encoding='utf-8')
 
 
 def install_signal_handlers() -> threading.Event:
@@ -156,6 +183,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('-c', '--config', required=True)
     parser.add_argument('--log-level')
+    parser.add_argument('--log-file', help='Append logs to this file, rotated daily at midnight (default: log to stderr)')
+    parser.add_argument('--log-retention-days', type=int, default=90, help='Number of rotated log files to keep. 0 keeps all of them (default: 90)')
     args = parser.parse_args()
 
     try:
@@ -166,8 +195,8 @@ def main() -> int:
     logging.basicConfig(
         format=LOG_FORMAT,
         datefmt='%Y-%m-%dT%H:%M:%S',
-        encoding='utf-8',
         level=log_level,
+        handlers=[make_log_handler(args.log_file, args.log_retention_days)],
     )
     logging.debug(json.dumps({"event_type": "debug_logging_enabled"}))
 
